@@ -1,0 +1,35 @@
+# CS-OpenClient-1.6 中文版（cn 分支）
+
+基于 V3tR1l1oN/CS-OpenClient-1.6 v1.6.1 源码的最小改动中文版，GPL-3.0。
+
+## 改动
+
+1. 服务器浏览器地区码 `0x03`（欧洲）→ `0xFF`（全球），离线列表可刷出本地/亚洲服务器（`steam_backend/src/offline_matchmaking.cpp`）。
+2. 默认语言 `language=schinese`（`game/cs16_profile.ini`）。
+3. 三份简体中文语言文件随包分发：`cstrike_schinese.txt`、`valve_schinese.txt`、`gameui_schinese.txt`。
+   仓库内以 UTF-8 存放在 `cn-assets/`（推送通道只支持 UTF-8），构建时由 workflow 转回
+   UTF-16LE+BOM 并放到 `cstrike/resource/`、`valve/resource/` 对应位置；转换已验证与原文件逐字节一致。
+4. GameUI 程序内写死的 161 条英文 UI 文本译为中文（`GameUI/GameUI_Interface.cpp` 英文列，
+   `\uXXXX` 转义）。注意：切回英文语言时这部分仍显示中文。
+5. 工具集 v145 → v143（GitHub 云端构建机为 VS2022）。
+
+## 安装（覆盖包）
+
+构建产物是覆盖包 zip，不是完整安装包：
+
+1. 先备份现有安装目录里将被覆盖的 exe/DLL 和 `cs16_profile.ini`。
+2. 把 zip 解压覆盖到现有安装目录（保留地图/模型资源、配置、收藏夹不动）。
+3. 启动游戏，应默认中文；服务器浏览器刷新应能刷出本地服。
+
+回滚：把备份文件拷回即可。
+
+## 限制
+
+- 协议仍为 48：刷出中国服不等于都能进，纯协议 49 的服务器仍进不去；
+  多协议（Reunion 类接受 48）或纯 48 的服务器可以进。
+- 资产（地图/模型等 Valve 资源）不在覆盖包内，继续用现有安装目录的。
+
+## 出处与许可证
+
+上游：https://github.com/V3tR1l1oN/CS-OpenClient-1.6 （GPL-3.0）。
+本分支改动同样以 GPL-3.0 提供；公开发布时需附源码。

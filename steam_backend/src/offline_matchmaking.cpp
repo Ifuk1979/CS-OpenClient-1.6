@@ -919,13 +919,13 @@ void InternetQuery( const RequestPtr& request )
     // ~0.1с и отдаёт ~230 серверов; tsarvar/tvar — зеркала с ~2400 адресов,
     // но пагинация идёт по ~1с на чанк (>12с) — только как запасной вариант,
     // если основной недоступен.
-    // Регион Europe (0x03): в основном RU+EU сервера, без US/Азии.
+    // CN build: region 0xFF (all) so local/Asian servers are listed too.
     // Если Европа почти пуста — откат на весь мир (0xFF).
     for ( const auto& master : kMasters )
     {
         if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
             return;
-        QueryMaster( master.host, master.port, 0x03, &job->targets, request.get() );
+        QueryMaster( master.host, master.port, 0xFF, &job->targets, request.get() );
         if ( job->targets.size() >= 20 )
             break;
         job->targets.clear();
@@ -941,7 +941,7 @@ void InternetQuery( const RequestPtr& request )
     const size_t primaryCount = job->targets.size();
     if ( primaryCount && primaryCount < 400 )
     {
-        QueryMaster( "ms.tsarvar.com", 27010, 0x03, &job->targets, request.get(), 2 );
+        QueryMaster( "ms.tsarvar.com", 27010, 0xFF, &job->targets, request.get(), 2 );
         std::vector<MasterTarget> mixed;
         mixed.reserve( job->targets.size() );
         for ( size_t i = 0; i < primaryCount || primaryCount + i < job->targets.size(); ++i )
