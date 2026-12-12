@@ -1,0 +1,118 @@
+name: Build CN
+
+on:
+  push:
+    branches: [cn]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build modules and stage overlay package
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = (Get-Location).Path
+          $bin = Join-Path $root 'bin\x64\Release'
+          $objects = Join-Path $root 'bin\obj'
+          # Same module map as tools/build_setup.ps1 (output path -> project)
+          $modules = [ordered]@{
+              'hl.exe'                        = 'launcher\launcher.vcxproj'
+              'steam_api.dll'                 = 'steam_backend\steam_api.vcxproj'
+              'mss32.dll'                     = 'external\miles\mss32_x64.vcxproj'
+              'valve\cl_dlls\GameUI.dll'      = 'projects\vs2026\GameUI.vcxproj'
+              'cstrike\cl_dlls\client.dll'    = 'projects\vs2026\cstrike_cdll.vcxproj'
+              'hw.dll'                        = 'projects\vs2026\hw_engine.vcxproj'
+              'vgui2.dll'                     = 'vgui2\vgui2.vcxproj'
+              'tier0.dll'                     = 'tier0\tier0.vcxproj'
+              'vgui.dll'                      = 'utils\vgui\vgui.vcxproj'
+              'FileSystem_Stdio.dll'          = $null
+              'valve\cl_dlls\particleman.dll' = 'projects\vs2026\particleman.vcxproj'
+              'a3dapi.dll'                    = 'projects\vs2026\a3dapi.vcxproj'
+              'proxy.dll'                     = 'projects\vs2026\Proxy.vcxproj'
+              'DemoPlayer.dll'                = 'HLTV\DemoPlayer\demoplayer.vcxproj'
+              'Core.dll'                      = 'HLTV\Core\Core.vcxproj'
+              'cstrike\dlls\mp.dll'           = 'projects\vs2026\cstrikedll.vcxproj'
+              'hlds.exe'                      = 'projects\vs2026\hlds.vcxproj'
+              'hltv.exe'                      = 'projects\vs2026\HLTV.vcxproj'
+              'swds.dll'                      = 'swds\swds.vcxproj'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe' | Select-Object -First 1
+          if (!$msbuild) { throw 'MSBuild not found' }
+          Write-Output "MSBuild: $msbuild"
+          # Prefer SDK 10.0.26100.0 (upstream), fall back to newest installed
+          $sdkRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include'
+          $sdks = Get-ChildItem $sdkRoot -Directory | ForEach-Object { $_.Name } | Sort-Object { [version]$_ }
+          Write-Output "Installed SDKs: $($sdks -join ', ')"
+          $sdk = if ($sdks -contains '10.0.26100.0') { '10.0.26100.0' } else { $sdks[-1] }
+          Write-Output "Using Windows SDK: $sdk"
+          $msbuildOptions = @('/t:Build', '/m', '/p:Configuration=Release', '/p:Platform=x64',
+              '/p:PlatformToolset=v143', "/p:WindowsTargetPlatformVersion=$sdk", '/v:minimal')
+          # Vendored dependencies junction (same as build_setup.ps1)
+          $installed = Join-Path $root 'external\installed\x64-windows-static-md'
+          $bundled = Join-Path $root 'external\deps\x64-windows-static-md'
+          if (!(Get-Item -LiteralPath $installed -Force -ErrorAction SilentlyContinue) -and
+              (Test-Path -LiteralPath (Join-Path $bundled 'lib\SDL2-static.lib'))) {
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $installed) | Out-Null
+              New-Item -ItemType Junction -Path $installed -Target $bundled | Out-Null
+          }
+          New-Item -ItemType Directory -Force -Path $objects | Out-Null
+          foreach ($module in $modules.Keys) {
+              Write-Output "Building $module"
+              if ($modules[$module]) {
+                  & $msbuild (@((Join-Path $root $modules[$module])) + $msbuildOptions)
+                  if ($LASTEXITCODE -ne 0) { throw "Build failed: $module" }
+              } else {
+                  $source = Join-Path $root 'filesystem_recon'
+                  $build = Join-Path $objects 'filesystem_recon-x64'
+                  & cmake.exe -S $source -B $build -A x64
+                  if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+                  & cmake.exe --build $build --config Release
+                  if ($LASTEXITCODE -ne 0) { throw 'CMake build failed' }
+                  New-Item -ItemType Directory -Force -Path $bin | Out-Null
+                  Copy-Item -LiteralPath (Join-Path $build 'Release\FileSystem_Stdio.dll') -Destination $bin -Force
+              }
+          }
+          # Stage overlay package (program files only, no game assets)
+          $stage = Join-Path $root 'overlay-stage'
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          foreach ($module in $modules.Keys) {
+              $dest = Join-Path $stage $module
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+              Copy-Item -LiteralPath (Join-Path $bin $module) -Destination $dest -Force
+          }
+          # Chinese language files: cn-assets holds UTF-8, game needs UTF-16LE+BOM
+          $langMap = @{
+              'cstrike_schinese.txt' = 'cstrike\resource\cstrike_schinese.txt'
+              'valve_schinese.txt'   = 'valve\resource\valve_schinese.txt'
+              'gameui_schinese.txt'  = 'valve\resource\gameui_schinese.txt'
+          }
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          $utf16 = [System.Text.UnicodeEncoding]::new($false, $true)
+          foreach ($name in $langMap.Keys) {
+              $text = [IO.File]::ReadAllText((Join-Path $root "cn-assets\$name"), $utf8)
+              $dest = Join-Path $stage $langMap[$name]
+              New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
+              [IO.File]::WriteAllText($dest, $text, $utf16)
+          }
+          Copy-Item -LiteralPath (Join-Path $root 'game\cs16_profile.ini') -Destination $stage -Force
+          Copy-Item -LiteralPath (Join-Path $root 'CN_README.md') -Destination $stage -Force
+          Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $stage 'OPENCLIENT-LICENSE.txt') -Force
+          & (Join-Path $root 'tools\assert_x64_pe.ps1') -Root $stage -Scan
+          Compress-Archive -Path "$stage\*" -DestinationPath (Join-Path $root 'CS-OpenClient-1.6-CN-overlay.zip') -Force
+          Get-Item (Join-Path $root 'CS-OpenClient-1.6-CN-overlay.zip') | Select-Object Name, Length
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: cn-build-${{ github.run_number }}
+          name: CS-OpenClient-1.6 中文版 build ${{ github.run_number }}
+          files: CS-OpenClient-1.6-CN-overlay.zip
