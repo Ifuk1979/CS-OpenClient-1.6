@@ -30,6 +30,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
+
+#pragma comment( lib, "winhttp.lib" )
 
 #include <cstdio>
 #include <algorithm>
@@ -943,17 +946,182 @@ DWORD WINAPI InternetWorkerThread( LPVOID parameter )
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// CN build: Steam Web API server list (IGameServersService/GetServerList).
+// Valve shut down the legacy hl2master (its hostname no longer resolves),
+// so servers registered with Steam -- including Chinese community servers
+// -- are only reachable through the Web API, the same source cs16browser
+// uses. Needs the user's own Steam Web API key from cs16_profile.ini
+// (steam_api_key=...); no key is built in, and without one this source is
+// skipped silently. The key is never written to the log.
+// ---------------------------------------------------------------------------
+std::string ReadSteamApiKey()
+{
+    // Same lookup order as offline_identity.cpp LoadProfileFile().
+    FILE* file = fopen( "steam_user_data\\profile.ini", "rt" );
+    if ( !file )
+        file = fopen( "cs16_profile.ini", "rt" );
+    if ( !file )
+        return std::string();
+    std::string result;
+    char line[512];
+    while ( fgets( line, sizeof( line ), file ) )
+    {
+        char* eq = strchr( line, '=' );
+        if ( !eq )
+            continue;
+        *eq = '\0';
+        char* key = line;
+        char* value = eq + 1;
+        while ( *key == ' ' || *key == '\t' )
+            ++key;
+        size_t keyLen = strlen( key );
+        while ( keyLen > 0 && ( key[keyLen - 1] == ' ' || key[keyLen - 1] == '\t' ) )
+            key[--keyLen] = '\0';
+        if ( _stricmp( key, "steam_api_key" ) != 0 )
+            continue;
+        while ( *value == ' ' || *value == '\t' || *value == '"' )
+            ++value;
+        size_t valueLen = strlen( value );
+        while ( valueLen > 0 && ( value[valueLen - 1] == '\r' || value[valueLen - 1] == '\n'
+                                  || value[valueLen - 1] == ' ' || value[valueLen - 1] == '\t'
+                                  || value[valueLen - 1] == '"' ) )
+            value[--valueLen] = '\0';
+        result.assign( value, valueLen );
+        break;
+    }
+    fclose( file );
+    return result;
+}
+
+int QueryWebApi( std::vector<MasterTarget>* out, Request* request )
+{
+    const std::string apiKey = ReadSteamApiKey();
+    if ( apiKey.empty() )
+    {
+        SB_Log( "mm: webapi found=0 total=%zu err=no_key", out->size() );
+        return 0;
+    }
+    for ( char c : apiKey )
+    {
+        const bool ok = ( c >= '0' && c <= '9' ) || ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' );
+        if ( !ok )
+        {
+            SB_Log( "mm: webapi found=0 total=%zu err=bad_key_format", out->size() );
+            return 0;
+        }
+    }
+    if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
+        return 0;
+
+    std::string path = "/IGameServersService/GetServerList/v1/?key=" + apiKey
+                       + "&filter=%5Cappid%5C10&limit=10000";
+    std::wstring widePath( path.begin(), path.end() );
+
+    // Automatic proxy so a system-proxy setup (e.g. v2rayN) is honoured;
+    // api.steampowered.com is often unreachable direct from CN networks.
+    HINTERNET session = WinHttpOpen( L"CS-OpenClient-CN", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                                     WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0 );
+    if ( !session )
+    {
+        SB_Log( "mm: webapi found=0 total=%zu err=winhttp_open_%lu", out->size(), GetLastError() );
+        return 0;
+    }
+    WinHttpSetTimeouts( session, 5000, 5000, 10000, 15000 );
+    HINTERNET connect = WinHttpConnect( session, L"api.steampowered.com", INTERNET_DEFAULT_HTTPS_PORT, 0 );
+    HINTERNET httpRequest = connect
+        ? WinHttpOpenRequest( connect, L"GET", widePath.c_str(), nullptr, WINHTTP_NO_REFERER,
+                              WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE )
+        : nullptr;
+    std::string body;
+    DWORD status = 0;
+    DWORD winErr = 0;
+    if ( httpRequest && WinHttpSendRequest( httpRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0 )
+         && WinHttpReceiveResponse( httpRequest, nullptr ) )
+    {
+        DWORD statusSize = sizeof( status );
+        WinHttpQueryHeaders( httpRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                             nullptr, &status, &statusSize, nullptr );
+        if ( status == 200 )
+        {
+            char buf[16384];
+            DWORD read = 0;
+            while ( body.size() < 8 * 1024 * 1024
+                    && WinHttpReadData( httpRequest, buf, sizeof( buf ), &read ) && read > 0 )
+            {
+                body.append( buf, read );
+                if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
+                    break;
+            }
+        }
+    }
+    else
+    {
+        winErr = GetLastError();
+    }
+    if ( httpRequest )
+        WinHttpCloseHandle( httpRequest );
+    if ( connect )
+        WinHttpCloseHandle( connect );
+    WinHttpCloseHandle( session );
+
+    if ( status != 200 )
+    {
+        if ( status != 0 )
+            SB_Log( "mm: webapi found=0 total=%zu err=http_%lu", out->size(), status );
+        else
+            SB_Log( "mm: webapi found=0 total=%zu err=winhttp_%lu", out->size(), winErr );
+        return 0;
+    }
+
+    // Minimal JSON scan: every server object carries "addr":"ip:port".
+    std::unordered_set<uint64> seen;
+    seen.reserve( out->size() + 1024 );
+    for ( const MasterTarget& target : *out )
+        seen.insert( ( static_cast<uint64>( target.ip ) << 32 ) | target.port );
+    int found = 0;
+    const char* cursor = body.c_str();
+    while ( const char* hit = strstr( cursor, "\"addr\"" ) )
+    {
+        cursor = hit + 6;
+        const char* colon = strchr( cursor, ':' );
+        if ( !colon )
+            break;
+        const char* open = strchr( colon, '"' );
+        if ( !open )
+            break;
+        const char* close = strchr( open + 1, '"' );
+        if ( !close )
+            break;
+        cursor = close + 1;
+        unsigned a = 0, b = 0, c = 0, d = 0, prt = 0;
+        if ( sscanf( open + 1, "%u.%u.%u.%u:%u", &a, &b, &c, &d, &prt ) != 5 )
+            continue;
+        if ( a > 255 || b > 255 || c > 255 || d > 255 || prt == 0 || prt > 65535 )
+            continue;
+        const uint32 ip = ( a << 24 ) | ( b << 16 ) | ( c << 8 ) | d;
+        if ( ip == 0 )
+            continue;
+        if ( seen.insert( ( static_cast<uint64>( ip ) << 32 ) | static_cast<uint16>( prt ) ).second )
+        {
+            out->push_back( { ip, static_cast<uint16>( prt ), 0, {} } );
+            ++found;
+        }
+    }
+    SB_Log( "mm: webapi found=%d total=%zu err=none bytes=%zu", found, out->size(), body.size() );
+    return found;
+}
+
 void InternetQuery( const RequestPtr& request )
 {
-    // CN build: query every master and merge (QueryMaster de-duplicates
-    // against addresses already in the target list). Chinese community
-    // servers register with Valve's official master, not with the Russian
-    // community masters, so ask Valve's hl2master for the Asia region
-    // (0x04) first; ms.varq.net adds the largest community coverage.
-    // Valve first also means Asian servers are A2S-queried first within
-    // the QueryTargets deadline.
+    // CN build: Steam Web API first (servers registered with Steam,
+    // including Chinese ones; also queried first by A2S within the
+    // deadline), then every community master merged in (QueryMaster
+    // de-duplicates against addresses already in the target list).
+    // Valve's hl2master entry was removed in build 4: the hostname no
+    // longer resolves (legacy master shut down), it only cost retries.
     static const struct { const char* host; uint16 port; uint8 region; int pages; const char* filter; DWORD timeoutMs; } kMasters[] = {
-        { "hl2master.steampowered.com", 27011, 0x04, 10, "\\appid\\10\\gamedir\\cstrike", 3000 },
         { "ms.varq.net", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
         { "ms.cs16.net", 27010, 0xFF, 4, "\\gamedir\\cstrike", 1800 },
         { "ms.tsarvar.com", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
@@ -964,6 +1132,7 @@ void InternetQuery( const RequestPtr& request )
         return;
     job->request = request;
     job->nextIndex = 0;
+    QueryWebApi( &job->targets, request.get() );
     for ( const auto& master : kMasters )
     {
         if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
@@ -975,35 +1144,19 @@ void InternetQuery( const RequestPtr& request )
                 master.host, static_cast<unsigned>( master.port ),
                 static_cast<unsigned>( master.region ), found, job->targets.size(),
                 error.reason, error.bytes, error.ignored );
-        // CN build: Valve's master is heavily rate limited and may drop a
-        // query; retry once, and if the Asia region still returns nothing
-        // fall back to a worldwide query.
-        const bool isValve = master.port == 27011;
-        if ( isValve && found == 0 && !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
-        {
-            MasterQueryError retryError;
-            found = QueryMaster( master.host, master.port, master.region, master.filter,
-                                 &job->targets, request.get(), master.pages, master.timeoutMs, &retryError );
-            SB_Log( "mm: master %s:%u region=0x%02X retry found=%d total=%zu err=%s bytes=%d ignored=%d",
-                    master.host, static_cast<unsigned>( master.port ),
-                    static_cast<unsigned>( master.region ), found, job->targets.size(),
-                    retryError.reason, retryError.bytes, retryError.ignored );
-        }
-        if ( isValve && found == 0 && master.region != 0xFF &&
-             !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
-        {
-            MasterQueryError worldError;
-            found = QueryMaster( master.host, master.port, 0xFF, master.filter,
-                                 &job->targets, request.get(), master.pages, master.timeoutMs, &worldError );
-            SB_Log( "mm: master %s:%u region=0xFF fallback found=%d total=%zu err=%s bytes=%d ignored=%d",
-                    master.host, static_cast<unsigned>( master.port ),
-                    found, job->targets.size(),
-                    worldError.reason, worldError.bytes, worldError.ignored );
-        }
     }
     if ( job->targets.empty() )
         return;
-    QueryTargets( job, 64, 10000 );
+    // CN build: 10s -> 20s. With the Web API the target list is several
+    // thousand addresses; empty/bot-only servers stay filtered out of the
+    // Internet list (upstream behaviour), the log line below shows how
+    // many targets survived A2S verification + filtering.
+    QueryTargets( job, 64, 20000 );
+    size_t shown = 0;
+    EnterCriticalSection( &request->lock );
+    shown = request->servers.size();
+    LeaveCriticalSection( &request->lock );
+    SB_Log( "mm: list targets=%zu shown=%zu", job->targets.size(), shown );
 }
 
 void QueryTargets( const std::shared_ptr<InternetJob>& job, int maxWorkers, DWORD timeout )

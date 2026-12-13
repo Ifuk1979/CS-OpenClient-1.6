@@ -13,6 +13,14 @@
    `\appid\10\gamedir\cstrike`、超时 3 秒、失败重试一次、亚洲区返回 0 时自动全球区再问；
    回包源校验放宽为只验端口（hl2master 多 IP 负载均衡）；日志 `mm: master` 行带
    `err=` 失败原因（dns/timeout/bad_reply）和收到字节数。
+   第四版：Valve 已下线旧 master（hl2master 域名不再解析，第三版日志 `err=dns` 实锤），
+   改走 Steam Web API `IGameServersService/GetServerList`（filter `\appid\10`，与
+   cs16browser 同源，中国服在此名单内）；需用户把自己的 Steam Web API key 填入
+   `cs16_profile.ini` 的 `steam_api_key=`（不内置任何 key，日志不记录 key）；
+   无 key 或请求失败自动跳过，社区 master 列表不受影响。hl2master 条目移除；
+   A2S 验活时限 10 秒 → 20 秒，日志新增 `mm: webapi` 与 `mm: list` 行。
+   「服务器」页 bot 控件布局文件 `CreateMultiplayerGameServerPage.res`（难度四档/
+   人数/勾选原被设为不可见）与 Bot 页布局一并随覆盖包分发。
 2. 单机 bot 菜单放行（`GameUI/CreateMultiplayerGameDialog.cpp`）：「开始新游戏」里可直接
    勾选机器人、设人数和 Bot 选项（ZBot 本体原已在 mp.dll，上游只给 CZ 显示入口）。
    「CPU玩家选项」页布局文件上游缺失，第三版自写
@@ -26,6 +34,11 @@
 6. GameUI 程序内写死的 161 条英文 UI 文本译为中文（`GameUI/GameUI_Interface.cpp` 英文列，
    `\uXXXX` 转义）。注意：切回英文语言时这部分仍显示中文。
 7. 工具集 v145 → v143（GitHub 云端构建机为 VS2022）。
+8. 第四版修人物模型高频抖动/拖影（`engine/cl_extrap.cpp`、`engine/cl_main.cpp`、
+   `cstrike/cl_dll/StudioModelRenderer.cpp`）：历史插值重复时间戳采样改为原地覆盖
+   （原会整帧跳到最新位置）、外推上限恢复原版 1.2（原钳 1.0 致冻结-跳变）、
+   自适应插值缓冲保留至少半个快照间隔余量、骨骼插值除数改实际快照间隔
+   （原写死 0.1 秒）。
 
 ## 安装（覆盖包）
 
@@ -33,7 +46,12 @@
 
 1. 先备份现有安装目录里将被覆盖的 exe/DLL 和 `cs16_profile.ini`。
 2. 把 zip 解压覆盖到现有安装目录（保留地图/模型资源、配置、收藏夹不动）。
-3. 启动游戏，应默认中文；「开始新游戏」可设置机器人；服务器浏览器刷新应能刷出本地服并按延迟排序。
+3. 第四版起刷中国服需填 key：打开安装目录 `cs16_profile.ini`，把自己的 Steam Web API
+   key 填到 `steam_api_key=` 后面（如 `steam_api_key=0123456789ABCDEF0123456789ABCDEF`），
+   保存。注意覆盖新版会重置此文件，填好的 key 先备份。无 key 时只刷社区 master。
+4. 启动游戏，应默认中文；「开始新游戏」服务器页可勾机器人、设人数和难度四档；
+   服务器浏览器刷新应能刷出本地服并按延迟排序；`steam_backend.log` 里
+   `mm: webapi found=` 应大于 0。
 
 回滚：把备份文件拷回即可。
 

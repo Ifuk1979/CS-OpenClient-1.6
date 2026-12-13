@@ -21,6 +21,20 @@ void CL_UpdatePositions( cl_entity_t* ent, float time )
 {
 	position_history_t* ph;
 
+	// CN build: live players are sampled on every packet; two packets can
+	// carry the same msg_time. A duplicate timestamp in the ring made
+	// CL_PureOrigin bail out to the latest position for a frame
+	// (freeze-then-jump at snapshot rate). Overwrite the newest sample
+	// in place instead of advancing the ring.
+	if ( ent->ph[ent->current_position].animtime != 0.0f
+		&& time <= ent->ph[ent->current_position].animtime )
+	{
+		ph = &ent->ph[ent->current_position];
+		VectorCopy( ent->curstate.angles, ph->angles );
+		VectorCopy( ent->curstate.origin, ph->origin );
+		return;
+	}
+
 	ent->current_position = ( ent->current_position + 1 ) & HISTORY_MASK;
 
 	ph = &ent->ph[ent->current_position];
@@ -127,7 +141,12 @@ static void CL_PureOrigin( cl_entity_t* ent, float targettime, vec_t* outorigin,
 		frac = 0;
 	else
 	{
-		const float maximum = livePlayer ? 1.0f : 1.2f;
+		// CN build: restore the original GoldSrc extrapolation cap of
+		// 1.2 for live players too. Clamping at 1.0 froze the model at
+		// the newest sample whenever the render target briefly passed
+		// it, then it jumped on the next snapshot -- the high-frequency
+		// jitter seen on bots and on low-update-rate servers.
+		const float maximum = 1.2f;
 		if ( frac > maximum )
 			frac = maximum;
 	}

@@ -2446,7 +2446,11 @@ static void CL_ComputeClientInterpolationAmount( usercmd_t* cmd )
 	// Keep the render timeline between real snapshots even on a server with a lower update rate.
 	if ( cl.snapshot_interval > 0.0 )
 	{
-		const double margin = (std::min)( cl.snapshot_jitter * 1.5, 0.025 );
+		// CN build: keep at least half a snapshot interval of margin.
+		// Jitter-only margin let the render target sit on the newest
+		// sample, so any late packet froze players for a frame.
+		const double margin = (std::min)(
+			(std::max)( cl.snapshot_jitter * 1.5, cl.snapshot_interval * 0.5 ), 0.050 );
 		const double target = (std::clamp)( ( cl.snapshot_interval + margin ) * 1000.0,
 			static_cast<double>( min_interp ), static_cast<double>( max_interp ) );
 		if ( cl.snapshot_buffer_msec == 0.0 )

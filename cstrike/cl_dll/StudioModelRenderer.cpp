@@ -510,7 +510,20 @@ float CStudioModelRenderer::StudioEstimateInterpolant( void )
 
 	if ( m_fDoInterp && ( m_pCurrentEntity->curstate.animtime >= m_pCurrentEntity->latched.prevanimtime + 0.01 ) )
 	{
-		dadt = (m_clTime - m_pCurrentEntity->curstate.animtime) / 0.1;
+		// CN build: divide by the actual snapshot interval instead of a
+		// hardcoded 0.1s. At 30Hz updates the old divisor advanced bone
+		// interpolation at a third of the real rate and then snapped,
+		// adding to the model jitter/ghosting.
+		float interval = m_pCurrentEntity->curstate.animtime - m_pCurrentEntity->latched.prevanimtime;
+		if (interval < 0.01f)
+			interval = 0.01f;
+		else if (interval > 0.25f)
+			interval = 0.25f;
+		dadt = (m_clTime - m_pCurrentEntity->curstate.animtime) / interval;
+		if (dadt < 0.0f)
+		{
+			dadt = 0.0f;
+		}
 		if (dadt > 2.0)
 		{
 			dadt = 2.0;
