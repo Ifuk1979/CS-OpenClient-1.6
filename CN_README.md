@@ -8,8 +8,16 @@
    `hl2master.steampowered.com:27011` 以亚洲区 `0x04` 查询（中国社区服向 Valve 登记）、
    新增 `ms.varq.net:27010` 全球查询，保留原三个社区 master；多个 master 全部查询、
    合并去重，不再问到 20 个就停；`steam_backend.log` 记录每个 master 返回数。
+   第三版修复查询包：去掉上游多余的 `FF FF FF FF` 前缀（Valve 严格校验首字节，
+   带前缀的请求被直接丢弃，社区 master 宽容才没暴露）；Valve 路 filter 改
+   `\appid\10\gamedir\cstrike`、超时 3 秒、失败重试一次、亚洲区返回 0 时自动全球区再问；
+   回包源校验放宽为只验端口（hl2master 多 IP 负载均衡）；日志 `mm: master` 行带
+   `err=` 失败原因（dns/timeout/bad_reply）和收到字节数。
 2. 单机 bot 菜单放行（`GameUI/CreateMultiplayerGameDialog.cpp`）：「开始新游戏」里可直接
    勾选机器人、设人数和 Bot 选项（ZBot 本体原已在 mp.dll，上游只给 CZ 显示入口）。
+   「CPU玩家选项」页布局文件上游缺失，第三版自写
+   `CreateMultiplayerGameBotPage.res` 随覆盖包分发到 `cstrike/resource/`
+   （仓库内存 `cn-assets/`）。
 3. 服务器列表改纯延迟排序（`GameUI/ServerBrowserDialog.cpp`），去掉俄/独联体服优先。
 4. 默认语言 `language=schinese`（`game/cs16_profile.ini`）。
 5. 三份简体中文语言文件随包分发：`cstrike_schinese.txt`、`valve_schinese.txt`、`gameui_schinese.txt`。

@@ -742,8 +742,18 @@ std::string FormatAddr( uint32 ipHost, uint16 portHost )
     return std::string( buf );
 }
 
-int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<MasterTarget>* out, Request* request,
-                 int pages = 10 )
+// CN build: error reporting for master queries so steam_backend.log shows
+// why a master returned nothing (dns / timeout / bad reply).
+struct MasterQueryError
+{
+    const char* reason = "none"; // none | dns | socket | timeout | bad_reply | cancelled
+    int bytes = 0;               // total bytes received from the master port
+    int ignored = 0;             // packets dropped by source-port check
+};
+
+int QueryMaster( const char* host, uint16 port, uint8 region, const char* filter,
+                 std::vector<MasterTarget>* out, Request* request,
+                 int pages = 10, DWORD timeoutMs = 1800, MasterQueryError* error = nullptr )
 {
     if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
         return 0;
@@ -755,7 +765,11 @@ int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<Master
     snprintf( service, sizeof( service ), "%u", static_cast<unsigned>( port ) );
     addrinfo* entries = nullptr;
     if ( getaddrinfo( host, service, &hints, &entries ) != 0 )
+    {
+        if ( error )
+            error->reason = "dns";
         return 0;
+    }
     sockaddr_in master = *reinterpret_cast<const sockaddr_in*>( entries->ai_addr );
     freeaddrinfo( entries );
     if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
@@ -763,13 +777,18 @@ int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<Master
 
     SOCKET sock = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP );
     if ( sock == INVALID_SOCKET )
+    {
+        if ( error )
+            error->reason = "socket";
         return 0;
+    }
     sockaddr_in local = {};
     local.sin_family = AF_INET;
     local.sin_addr.s_addr = INADDR_ANY;
     bind( sock, reinterpret_cast<sockaddr*>( &local ), sizeof( local ) );
 
     int found = 0;
+    bool sawReply = false;
     std::string last = "0.0.0.0:0";
     std::unordered_set<uint64> seen;
     seen.reserve( out->size() + 256 );
@@ -779,20 +798,23 @@ int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<Master
     {
         if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
             break;
+        // Standard Master Server Query packet: '1' + region + seed + filter.
+        // No FF FF FF FF prefix (that only appears in replies); Valve's
+        // hl2master strictly drops requests starting with 0xFF, while the
+        // community masters tolerated the old upstream prefix.
         std::string packet;
-        packet.append( "\xFF\xFF\xFF\xFF", 4 );
         packet += '1';
-        packet += static_cast<char>( region ); // 0x03 = Europe (RU+EU), 0xFF = all
+        packet += static_cast<char>( region ); // 0x04 = Asia, 0xFF = all
         packet += last;
         packet += '\0';
-        packet += "\\gamedir\\cstrike";
+        packet += filter;
         packet += '\0';
         sendto( sock, packet.data(), static_cast<int>( packet.size() ), 0,
                 reinterpret_cast<const sockaddr*>( &master ), sizeof( master ) );
 
         unsigned char buffer[8192];
         int received = 0;
-        const DWORD deadline = GetTickCount() + 1800;
+        const DWORD deadline = GetTickCount() + timeoutMs;
         while ( GetTickCount() < deadline )
         {
             if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
@@ -808,13 +830,29 @@ int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<Master
             int fromSize = sizeof( from );
             received = recvfrom( sock, reinterpret_cast<char*>( buffer ), sizeof( buffer ), 0,
                                  reinterpret_cast<sockaddr*>( &from ), &fromSize );
-            if ( received > 0 && ( from.sin_addr.s_addr != master.sin_addr.s_addr || from.sin_port != master.sin_port ) )
+            // CN build: only verify the source port. hl2master is a
+            // load-balanced hostname and may reply from a different IP
+            // than the first getaddrinfo result.
+            if ( received > 0 && from.sin_port != master.sin_port )
+            {
+                if ( error )
+                    ++error->ignored;
                 received = 0;
+            }
             if ( received > 0 )
+            {
+                if ( error )
+                    error->bytes += received;
                 break;
+            }
         }
         if ( received < 6 || memcmp( buffer, "\xFF\xFF\xFF\xFF", 4 ) != 0 || buffer[4] != 'f' || buffer[5] != 0x0A )
+        {
+            if ( error && received > 0 )
+                error->reason = "bad_reply";
             break;
+        }
+        sawReply = true;
 
         bool terminated = false;
         uint32 lastIp = 0;
@@ -845,6 +883,8 @@ int QueryMaster( const char* host, uint16 port, uint8 region, std::vector<Master
         last = next;
     }
     closesocket( sock );
+    if ( error && !sawReply && std::strcmp( error->reason, "none" ) == 0 )
+        error->reason = InterlockedCompareExchange( &request->cancelled, 0, 0 ) ? "cancelled" : "timeout";
     return found;
 }
 
@@ -912,12 +952,12 @@ void InternetQuery( const RequestPtr& request )
     // (0x04) first; ms.varq.net adds the largest community coverage.
     // Valve first also means Asian servers are A2S-queried first within
     // the QueryTargets deadline.
-    static const struct { const char* host; uint16 port; uint8 region; int pages; } kMasters[] = {
-        { "hl2master.steampowered.com", 27011, 0x04, 10 },
-        { "ms.varq.net", 27010, 0xFF, 8 },
-        { "ms.cs16.net", 27010, 0xFF, 4 },
-        { "ms.tsarvar.com", 27010, 0xFF, 8 },
-        { "ms.tvar.me", 27010, 0xFF, 8 },
+    static const struct { const char* host; uint16 port; uint8 region; int pages; const char* filter; DWORD timeoutMs; } kMasters[] = {
+        { "hl2master.steampowered.com", 27011, 0x04, 10, "\\appid\\10\\gamedir\\cstrike", 3000 },
+        { "ms.varq.net", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
+        { "ms.cs16.net", 27010, 0xFF, 4, "\\gamedir\\cstrike", 1800 },
+        { "ms.tsarvar.com", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
+        { "ms.tvar.me", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
     };
     std::shared_ptr<InternetJob> job( new ( std::nothrow ) InternetJob() );
     if ( !job )
@@ -928,11 +968,38 @@ void InternetQuery( const RequestPtr& request )
     {
         if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
             return;
-        const int found = QueryMaster( master.host, master.port, master.region,
-                                       &job->targets, request.get(), master.pages );
-        SB_Log( "mm: master %s:%u region=0x%02X found=%d total=%zu",
+        MasterQueryError error;
+        int found = QueryMaster( master.host, master.port, master.region, master.filter,
+                                 &job->targets, request.get(), master.pages, master.timeoutMs, &error );
+        SB_Log( "mm: master %s:%u region=0x%02X found=%d total=%zu err=%s bytes=%d ignored=%d",
                 master.host, static_cast<unsigned>( master.port ),
-                static_cast<unsigned>( master.region ), found, job->targets.size() );
+                static_cast<unsigned>( master.region ), found, job->targets.size(),
+                error.reason, error.bytes, error.ignored );
+        // CN build: Valve's master is heavily rate limited and may drop a
+        // query; retry once, and if the Asia region still returns nothing
+        // fall back to a worldwide query.
+        const bool isValve = master.port == 27011;
+        if ( isValve && found == 0 && !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
+        {
+            MasterQueryError retryError;
+            found = QueryMaster( master.host, master.port, master.region, master.filter,
+                                 &job->targets, request.get(), master.pages, master.timeoutMs, &retryError );
+            SB_Log( "mm: master %s:%u region=0x%02X retry found=%d total=%zu err=%s bytes=%d ignored=%d",
+                    master.host, static_cast<unsigned>( master.port ),
+                    static_cast<unsigned>( master.region ), found, job->targets.size(),
+                    retryError.reason, retryError.bytes, retryError.ignored );
+        }
+        if ( isValve && found == 0 && master.region != 0xFF &&
+             !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
+        {
+            MasterQueryError worldError;
+            found = QueryMaster( master.host, master.port, 0xFF, master.filter,
+                                 &job->targets, request.get(), master.pages, master.timeoutMs, &worldError );
+            SB_Log( "mm: master %s:%u region=0xFF fallback found=%d total=%zu err=%s bytes=%d ignored=%d",
+                    master.host, static_cast<unsigned>( master.port ),
+                    found, job->targets.size(),
+                    worldError.reason, worldError.bytes, worldError.ignored );
+        }
     }
     if ( job->targets.empty() )
         return;
