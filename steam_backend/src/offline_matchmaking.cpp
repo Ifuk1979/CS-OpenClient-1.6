@@ -905,54 +905,37 @@ DWORD WINAPI InternetWorkerThread( LPVOID parameter )
 
 void InternetQuery( const RequestPtr& request )
 {
-    static const struct { const char* host; uint16 port; } kMasters[] = {
-        { "ms.cs16.net", 27010 },
-        { "ms.tsarvar.com", 27010 },
-        { "ms.tvar.me", 27010 },
+    // CN build: query every master and merge (QueryMaster de-duplicates
+    // against addresses already in the target list). Chinese community
+    // servers register with Valve's official master, not with the Russian
+    // community masters, so ask Valve's hl2master for the Asia region
+    // (0x04) first; ms.varq.net adds the largest community coverage.
+    // Valve first also means Asian servers are A2S-queried first within
+    // the QueryTargets deadline.
+    static const struct { const char* host; uint16 port; uint8 region; int pages; } kMasters[] = {
+        { "hl2master.steampowered.com", 27011, 0x04, 10 },
+        { "ms.varq.net", 27010, 0xFF, 8 },
+        { "ms.cs16.net", 27010, 0xFF, 4 },
+        { "ms.tsarvar.com", 27010, 0xFF, 8 },
+        { "ms.tvar.me", 27010, 0xFF, 8 },
     };
     std::shared_ptr<InternetJob> job( new ( std::nothrow ) InternetJob() );
     if ( !job )
         return;
     job->request = request;
     job->nextIndex = 0;
-    // Один мастер за раз, как у Valve (hl1master). ms.cs16.net отвечает за
-    // ~0.1с и отдаёт ~230 серверов; tsarvar/tvar — зеркала с ~2400 адресов,
-    // но пагинация идёт по ~1с на чанк (>12с) — только как запасной вариант,
-    // если основной недоступен.
-    // CN build: region 0xFF (all) so local/Asian servers are listed too.
-    // Если Европа почти пуста — откат на весь мир (0xFF).
     for ( const auto& master : kMasters )
     {
         if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
             return;
-        QueryMaster( master.host, master.port, 0xFF, &job->targets, request.get() );
-        if ( job->targets.size() >= 20 )
-            break;
-        job->targets.clear();
-    }
-    if ( job->targets.empty() )
-    {
-        // Европа пуста везде — пробуем весь мир первым мастером.
-        QueryMaster( kMasters[0].host, kMasters[0].port, 0xFF, &job->targets, request.get() );
+        const int found = QueryMaster( master.host, master.port, master.region,
+                                       &job->targets, request.get(), master.pages );
+        SB_Log( "mm: master %s:%u region=0x%02X found=%d total=%zu",
+                master.host, static_cast<unsigned>( master.port ),
+                static_cast<unsigned>( master.region ), found, job->targets.size() );
     }
     if ( job->targets.empty() )
         return;
-
-    const size_t primaryCount = job->targets.size();
-    if ( primaryCount && primaryCount < 400 )
-    {
-        QueryMaster( "ms.tsarvar.com", 27010, 0xFF, &job->targets, request.get(), 2 );
-        std::vector<MasterTarget> mixed;
-        mixed.reserve( job->targets.size() );
-        for ( size_t i = 0; i < primaryCount || primaryCount + i < job->targets.size(); ++i )
-        {
-            if ( i < primaryCount )
-                mixed.push_back( std::move( job->targets[i] ) );
-            if ( primaryCount + i < job->targets.size() )
-                mixed.push_back( std::move( job->targets[primaryCount + i] ) );
-        }
-        job->targets.swap( mixed );
-    }
     QueryTargets( job, 64, 10000 );
 }
 

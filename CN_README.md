@@ -4,14 +4,20 @@
 
 ## 改动
 
-1. 服务器浏览器地区码 `0x03`（欧洲）→ `0xFF`（全球），离线列表可刷出本地/亚洲服务器（`steam_backend/src/offline_matchmaking.cpp`）。
-2. 默认语言 `language=schinese`（`game/cs16_profile.ini`）。
-3. 三份简体中文语言文件随包分发：`cstrike_schinese.txt`、`valve_schinese.txt`、`gameui_schinese.txt`。
+1. 服务器浏览器 master 改造（`steam_backend/src/offline_matchmaking.cpp`）：新增 Valve 官方
+   `hl2master.steampowered.com:27011` 以亚洲区 `0x04` 查询（中国社区服向 Valve 登记）、
+   新增 `ms.varq.net:27010` 全球查询，保留原三个社区 master；多个 master 全部查询、
+   合并去重，不再问到 20 个就停；`steam_backend.log` 记录每个 master 返回数。
+2. 单机 bot 菜单放行（`GameUI/CreateMultiplayerGameDialog.cpp`）：「开始新游戏」里可直接
+   勾选机器人、设人数和 Bot 选项（ZBot 本体原已在 mp.dll，上游只给 CZ 显示入口）。
+3. 服务器列表改纯延迟排序（`GameUI/ServerBrowserDialog.cpp`），去掉俄/独联体服优先。
+4. 默认语言 `language=schinese`（`game/cs16_profile.ini`）。
+5. 三份简体中文语言文件随包分发：`cstrike_schinese.txt`、`valve_schinese.txt`、`gameui_schinese.txt`。
    仓库内以 UTF-8 存放在 `cn-assets/`（推送通道只支持 UTF-8），构建时由 workflow 转回
    UTF-16LE+BOM 并放到 `cstrike/resource/`、`valve/resource/` 对应位置；转换已验证与原文件逐字节一致。
-4. GameUI 程序内写死的 161 条英文 UI 文本译为中文（`GameUI/GameUI_Interface.cpp` 英文列，
+6. GameUI 程序内写死的 161 条英文 UI 文本译为中文（`GameUI/GameUI_Interface.cpp` 英文列，
    `\uXXXX` 转义）。注意：切回英文语言时这部分仍显示中文。
-5. 工具集 v145 → v143（GitHub 云端构建机为 VS2022）。
+7. 工具集 v145 → v143（GitHub 云端构建机为 VS2022）。
 
 ## 安装（覆盖包）
 
@@ -19,7 +25,7 @@
 
 1. 先备份现有安装目录里将被覆盖的 exe/DLL 和 `cs16_profile.ini`。
 2. 把 zip 解压覆盖到现有安装目录（保留地图/模型资源、配置、收藏夹不动）。
-3. 启动游戏，应默认中文；服务器浏览器刷新应能刷出本地服。
+3. 启动游戏，应默认中文；「开始新游戏」可设置机器人；服务器浏览器刷新应能刷出本地服并按延迟排序。
 
 回滚：把备份文件拷回即可。
 

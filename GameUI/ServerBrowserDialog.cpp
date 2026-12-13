@@ -830,11 +830,6 @@ int SortByPing( vgui2::ListPanel*, const vgui2::ListPanelItem& first, const vgui
 	return CompareNumbers( a < 0 ? 65536 : a, b < 0 ? 65536 : b );
 }
 
-int SortByRegionalPing( vgui2::ListPanel* list, const vgui2::ListPanelItem& first, const vgui2::ListPanelItem& second )
-{
-	const int regional = CompareNumbers( second.kv->GetInt( "Regional" ), first.kv->GetInt( "Regional" ) );
-	return regional ? regional : SortByPing( list, first, second );
-}
 }
 
 class CServerListResponse : public IServerListResponse
@@ -1015,7 +1010,7 @@ CServerBrowserDialog::CServerBrowserDialog( vgui2::Panel* parent )
 		m_pServerList->SetColumnHeaderText( Ping, const_cast<wchar_t*>( L"\u041f\u0438\u043d\u0433" ) );
 	}
 	m_pServerList->SetSortFunc( Players, SortByPlayers );
-	m_pServerList->SetSortFunc( Ping, SortByRegionalPing );
+	m_pServerList->SetSortFunc( Ping, SortByPing ); // CN build: pure latency, no RU/CIS priority
 	m_pServerList->SetColumnSortable( Password, false );
 	m_pServerList->SetColumnSortable( Bots, false );
 	m_pServerList->SetColumnSortable( Country, false );

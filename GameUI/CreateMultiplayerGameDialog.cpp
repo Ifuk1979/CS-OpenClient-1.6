@@ -1,4 +1,4 @@
-//========= Copyright © 1996-2002, Valve LLC, All rights reserved. ============
+//========= Copyright Â© 1996-2002, Valve LLC, All rights reserved. ============
 //
 // Purpose: 
 //
@@ -34,7 +34,10 @@ CCreateMultiplayerGameDialog::CCreateMultiplayerGameDialog( vgui2::Panel* parent
 {
 	SetHDProportional( true );
 	SetSize( GetProportionalScaledValue( 448 ), GetProportionalScaledValue( 460 ) );
-	m_bBotsEnabled = !stricmp( ModInfo()->GetGameDescription(), "Condition Zero" );
+	// CN build: ZBot is compiled into mp.dll for Counter-Strike too; upstream
+	// only enabled the bot UI for Condition Zero. Allow both games.
+	m_bBotsEnabled = !stricmp( ModInfo()->GetGameDescription(), "Condition Zero" )
+		|| !stricmp( ModInfo()->GetGameDescription(), "Counter-Strike" );
 
 	SetCloseSound( "sound/UI/launch_dnmenu1.wav" );
 	g_pTaskbar->AddTask( GetVPanel() );
@@ -70,7 +73,7 @@ CCreateMultiplayerGameDialog::CCreateMultiplayerGameDialog( vgui2::Panel* parent
 		m_pBotSavedData->SetString( "bot_chatter", "normal" );
 	}
 
-	if ( !stricmp( ModInfo()->GetGameDescription(), "Condition Zero" ) )
+	if ( m_bBotsEnabled )
 	{
 		// add a page of advanced bot controls
 		// NOTE: These controls will use the bot keys to initialize their values
