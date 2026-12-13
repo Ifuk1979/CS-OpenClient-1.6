@@ -524,9 +524,12 @@ float CStudioModelRenderer::StudioEstimateInterpolant( void )
 		{
 			dadt = 0.0f;
 		}
-		if (dadt > 2.0)
+		// CN build: clamp to 1.0. Extrapolating bone/controller blends
+		// past the newest snapshot (up to 2.0) overshot every snapshot
+		// and snapped back, adding pose ghosting on top of position.
+		if (dadt > 1.0)
 		{
-			dadt = 2.0;
+			dadt = 1.0;
 		}
 	}
 	return dadt;
@@ -1215,11 +1218,25 @@ void CStudioModelRenderer::StudioEstimateGait( entity_state_t *pplayer )
 	}
 	else
 	{
-		m_pPlayerInfo->gaityaw = (atan2(est_velocity[1], est_velocity[0]) * 180 / M_PI);
+		// CN build: low-pass the gait yaw. It was recomputed from the
+		// per-frame origin difference with no smoothing, so any origin
+		// quantisation went straight into atan2 and the legs snapped
+		// direction every snapshot.
+		float flTargetYaw = (atan2(est_velocity[1], est_velocity[0]) * 180 / M_PI);
+		float flYawDiff = flTargetYaw - m_pPlayerInfo->gaityaw;
+		flYawDiff = flYawDiff - (int)(flYawDiff / 360) * 360;
+		if (flYawDiff > 180)
+			flYawDiff -= 360;
+		if (flYawDiff < -180)
+			flYawDiff += 360;
+		float flAlpha = dt * 25.0f;
+		if (flAlpha > 1.0f)
+			flAlpha = 1.0f;
+		m_pPlayerInfo->gaityaw += flYawDiff * flAlpha;
 		if (m_pPlayerInfo->gaityaw > 180)
-			m_pPlayerInfo->gaityaw = 180;
+			m_pPlayerInfo->gaityaw -= 360;
 		if (m_pPlayerInfo->gaityaw < -180)
-			m_pPlayerInfo->gaityaw = -180;
+			m_pPlayerInfo->gaityaw += 360;
 	}
 
 }

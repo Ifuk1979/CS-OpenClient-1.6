@@ -690,6 +690,8 @@ struct MasterTarget
     uint16 port;
     uint16 connectionPort = 0;
     std::string requestedAddress;
+    int players = -1; // CN build: Web API metadata, -1 = unknown
+    int region = -1;  // CN build: Web API region code, 4 = Asia
 };
 
 struct InternetJob
@@ -715,14 +717,14 @@ bool QueryServerInfo( SOCKET socket, const sockaddr_in& target, volatile LONG* c
     const uint32 ip = ntohl( target.sin_addr.s_addr );
     const uint16 port = ntohs( target.sin_port );
     QueryPerformanceCounter( &start );
-    if ( SendAndRecv( socket, kInfoQuery, sizeof( kInfoQuery ), target, buffer, sizeof( buffer ), &received, 1600, cancelled ) )
+    if ( SendAndRecv( socket, kInfoQuery, sizeof( kInfoQuery ), target, buffer, sizeof( buffer ), &received, 900, cancelled ) )
     {
         if ( received >= 9 && std::memcmp( buffer, "\xFF\xFF\xFF\xFF" "A", 5 ) == 0 )
         {
             unsigned char request[sizeof( kInfoQuery ) + 4];
             std::memcpy( request, kInfoQuery, sizeof( kInfoQuery ) );
             std::memcpy( request + sizeof( kInfoQuery ), buffer + 5, 4 );
-            SendAndRecv( socket, request, sizeof( request ), target, buffer, sizeof( buffer ), &received, 1200, cancelled );
+            SendAndRecv( socket, request, sizeof( request ), target, buffer, sizeof( buffer ), &received, 700, cancelled );
         }
         QueryPerformanceCounter( &end );
         if ( ParseInfo( buffer, received, ip, port, PingNowMs( start, end ), &item ) )
@@ -731,7 +733,7 @@ bool QueryServerInfo( SOCKET socket, const sockaddr_in& target, volatile LONG* c
     if ( InterlockedCompareExchange( cancelled, 0, 0 ) )
         return false;
     QueryPerformanceCounter( &start );
-    if ( !SendAndRecv( socket, kDetailsQuery, sizeof( kDetailsQuery ), target, buffer, sizeof( buffer ), &received, 900, cancelled ) )
+    if ( !SendAndRecv( socket, kDetailsQuery, sizeof( kDetailsQuery ), target, buffer, sizeof( buffer ), &received, 500, cancelled ) )
         return false;
     QueryPerformanceCounter( &end );
     return ParseInfo( buffer, received, ip, port, PingNowMs( start, end ), &item );
@@ -1103,60 +1105,164 @@ int QueryWebApi( std::vector<MasterTarget>* out, Request* request )
         const uint32 ip = ( a << 24 ) | ( b << 16 ) | ( c << 8 ) | d;
         if ( ip == 0 )
             continue;
+        // CN build: pull players/region from the same JSON object so the
+        // A2S queue can verify Asian and populated servers first. The
+        // master-style filter has no documented region key, so the
+        // global list is fetched once and prioritised locally instead
+        // of gambling on an undocumented \region\ filter.
+        int players = -1;
+        int region = -1;
+        const char* segmentEnd = strstr( cursor, "\"addr\"" );
+        if ( !segmentEnd )
+            segmentEnd = body.c_str() + body.size();
+        const char* playersHit = strstr( cursor, "\"players\":" );
+        if ( playersHit && playersHit < segmentEnd )
+            sscanf( playersHit + 10, "%d", &players );
+        const char* regionHit = strstr( cursor, "\"region\":" );
+        if ( regionHit && regionHit < segmentEnd )
+            sscanf( regionHit + 9, "%d", &region );
         if ( seen.insert( ( static_cast<uint64>( ip ) << 32 ) | static_cast<uint16>( prt ) ).second )
         {
-            out->push_back( { ip, static_cast<uint16>( prt ), 0, {} } );
+            out->push_back( { ip, static_cast<uint16>( prt ), 0, {}, players, region } );
             ++found;
         }
     }
-    SB_Log( "mm: webapi found=%d total=%zu err=none bytes=%zu", found, out->size(), body.size() );
+    // CN build: Asia first, then most populated. Empty servers are
+    // filtered out of the Internet list anyway, so verifying them last
+    // means the deadline truncates empties, not playable servers.
+    std::stable_sort( out->begin(), out->end(),
+        []( const MasterTarget& lhs, const MasterTarget& rhs ) {
+            const bool lhsAsia = lhs.region == 4;
+            const bool rhsAsia = rhs.region == 4;
+            if ( lhsAsia != rhsAsia )
+                return lhsAsia;
+            return lhs.players > rhs.players;
+        } );
+    int asia = 0;
+    for ( const MasterTarget& target : *out )
+        if ( target.region == 4 )
+            ++asia;
+    SB_Log( "mm: webapi found=%d total=%zu asia=%d err=none bytes=%zu", found, out->size(), asia, body.size() );
     return found;
+}
+
+// CN build: community masters queried in parallel (each into its own
+// vector, merged afterwards). Sequentially they cost ~14s before A2S
+// even started; in parallel the slowest one bounds the stage.
+struct MasterThreadJob
+{
+    const char* host;
+    uint16 port;
+    uint8 region;
+    int pages;
+    const char* filter;
+    DWORD timeoutMs;
+    Request* request;
+    std::vector<MasterTarget> targets;
+    MasterQueryError error;
+    int found = 0;
+};
+
+DWORD WINAPI MasterQueryThread( LPVOID parameter )
+{
+    MasterThreadJob* job = static_cast<MasterThreadJob*>( parameter );
+    job->found = QueryMaster( job->host, job->port, job->region, job->filter,
+                              &job->targets, job->request, job->pages, job->timeoutMs, &job->error );
+    return 0;
+}
+
+size_t CountShown( const RequestPtr& request )
+{
+    EnterCriticalSection( &request->lock );
+    const size_t shown = request->servers.size();
+    LeaveCriticalSection( &request->lock );
+    return shown;
 }
 
 void InternetQuery( const RequestPtr& request )
 {
-    // CN build: Steam Web API first (servers registered with Steam,
-    // including Chinese ones; also queried first by A2S within the
-    // deadline), then every community master merged in (QueryMaster
-    // de-duplicates against addresses already in the target list).
-    // Valve's hl2master entry was removed in build 4: the hostname no
-    // longer resolves (legacy master shut down), it only cost retries.
+    // CN build stage 1: Steam Web API list (servers registered with
+    // Steam, including Chinese ones), A2S-verified immediately so a
+    // usable list appears in seconds. The UI pump already publishes
+    // rows incrementally while refreshing. Valve's hl2master entry was
+    // removed in build 4: the hostname no longer resolves.
     static const struct { const char* host; uint16 port; uint8 region; int pages; const char* filter; DWORD timeoutMs; } kMasters[] = {
         { "ms.varq.net", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
         { "ms.cs16.net", 27010, 0xFF, 4, "\\gamedir\\cstrike", 1800 },
         { "ms.tsarvar.com", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
         { "ms.tvar.me", 27010, 0xFF, 8, "\\gamedir\\cstrike", 1800 },
     };
+    const DWORD started = GetTickCount();
     std::shared_ptr<InternetJob> job( new ( std::nothrow ) InternetJob() );
     if ( !job )
         return;
     job->request = request;
     job->nextIndex = 0;
     QueryWebApi( &job->targets, request.get() );
-    for ( const auto& master : kMasters )
+    SB_Log( "mm: stage webapi targets=%zu ms=%lu", job->targets.size(),
+            static_cast<unsigned long>( GetTickCount() - started ) );
+    if ( !job->targets.empty() && !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
     {
-        if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
-            return;
-        MasterQueryError error;
-        int found = QueryMaster( master.host, master.port, master.region, master.filter,
-                                 &job->targets, request.get(), master.pages, master.timeoutMs, &error );
-        SB_Log( "mm: master %s:%u region=0x%02X found=%d total=%zu err=%s bytes=%d ignored=%d",
-                master.host, static_cast<unsigned>( master.port ),
-                static_cast<unsigned>( master.region ), found, job->targets.size(),
-                error.reason, error.bytes, error.ignored );
+        // 128 workers (was 64): each holds one UDP socket; the burst is
+        // ~10k small queries, well within home NAT table limits.
+        QueryTargets( job, 128, 12000 );
+        SB_Log( "mm: stage a2s-webapi shown=%zu ms=%lu", CountShown( request ),
+                static_cast<unsigned long>( GetTickCount() - started ) );
     }
-    if ( job->targets.empty() )
+    if ( InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
         return;
-    // CN build: 10s -> 20s. With the Web API the target list is several
-    // thousand addresses; empty/bot-only servers stay filtered out of the
-    // Internet list (upstream behaviour), the log line below shows how
-    // many targets survived A2S verification + filtering.
-    QueryTargets( job, 64, 20000 );
-    size_t shown = 0;
-    EnterCriticalSection( &request->lock );
-    shown = request->servers.size();
-    LeaveCriticalSection( &request->lock );
-    SB_Log( "mm: list targets=%zu shown=%zu", job->targets.size(), shown );
+
+    // CN build stage 2: community masters in parallel, merged and
+    // de-duplicated against stage 1, then A2S for the new addresses
+    // only. They no longer block the first usable list.
+    MasterThreadJob masterJobs[4];
+    HANDLE masterThreads[4] = {};
+    for ( size_t i = 0; i < 4; ++i )
+    {
+        masterJobs[i] = { kMasters[i].host, kMasters[i].port, kMasters[i].region,
+                          kMasters[i].pages, kMasters[i].filter, kMasters[i].timeoutMs,
+                          request.get(), {}, {}, 0 };
+        masterThreads[i] = CreateThread( nullptr, 0, MasterQueryThread, &masterJobs[i], 0, nullptr );
+        if ( !masterThreads[i] )
+            MasterQueryThread( &masterJobs[i] ); // fall back to inline
+    }
+    for ( size_t i = 0; i < 4; ++i )
+        if ( masterThreads[i] )
+        {
+            WaitForSingleObject( masterThreads[i], INFINITE );
+            CloseHandle( masterThreads[i] );
+        }
+    std::unordered_set<uint64> seen;
+    seen.reserve( job->targets.size() + 4096 );
+    for ( const MasterTarget& target : job->targets )
+        seen.insert( ( static_cast<uint64>( target.ip ) << 32 ) | target.port );
+    std::shared_ptr<InternetJob> extra( new ( std::nothrow ) InternetJob() );
+    if ( !extra )
+        return;
+    extra->request = request;
+    extra->nextIndex = 0;
+    for ( size_t i = 0; i < 4; ++i )
+    {
+        int added = 0;
+        for ( const MasterTarget& target : masterJobs[i].targets )
+            if ( seen.insert( ( static_cast<uint64>( target.ip ) << 32 ) | target.port ).second )
+            {
+                extra->targets.push_back( target );
+                ++added;
+            }
+        SB_Log( "mm: master %s:%u region=0x%02X found=%d total=%zu err=%s bytes=%d ignored=%d",
+                masterJobs[i].host, static_cast<unsigned>( masterJobs[i].port ),
+                static_cast<unsigned>( masterJobs[i].region ), added,
+                job->targets.size() + extra->targets.size(),
+                masterJobs[i].error.reason, masterJobs[i].error.bytes, masterJobs[i].error.ignored );
+    }
+    SB_Log( "mm: stage masters new=%zu ms=%lu", extra->targets.size(),
+            static_cast<unsigned long>( GetTickCount() - started ) );
+    if ( !extra->targets.empty() && !InterlockedCompareExchange( &request->cancelled, 0, 0 ) )
+        QueryTargets( extra, 128, 8000 );
+    SB_Log( "mm: list targets=%zu shown=%zu ms=%lu",
+            job->targets.size() + extra->targets.size(), CountShown( request ),
+            static_cast<unsigned long>( GetTickCount() - started ) );
 }
 
 void QueryTargets( const std::shared_ptr<InternetJob>& job, int maxWorkers, DWORD timeout )

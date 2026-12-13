@@ -2369,11 +2369,31 @@ void CL_ComputePacketLoss()
 
 void CL_RecordSnapshotTiming()
 {
-	if ( cls.state != ca_active || cls.demoplayback || cls.passive || cls.netchan.remote_address.type == NA_LOOPBACK )
+	// CN build: loopback (local bot game) must be measured too. Excluding
+	// it left snapshot_interval at 0 locally, so the interpolation delay
+	// stayed at ex_interp/updaterate (~10ms) against a 33ms snapshot
+	// interval and players froze/jumped every snapshot.
+	if ( cls.state != ca_active || cls.demoplayback || cls.passive )
 		return;
 
 	const double serverTime = cl.mtime[0];
-	if ( !std::isfinite( serverTime ) || serverTime <= cl.snapshot_server_time )
+	if ( !std::isfinite( serverTime ) )
+		return;
+	// CN build: a new connection or map restart resets the server clock
+	// and packet sequence; drop stale statistics instead of carrying the
+	// previous server's interval/jitter into the new game.
+	if ( cl.snapshot_timing_sequence
+		&& ( cls.netchan.incoming_sequence < cl.snapshot_timing_sequence
+			|| serverTime < cl.snapshot_server_time ) )
+	{
+		cl.snapshot_timing_sequence = 0;
+		cl.snapshot_server_time = 0.0;
+		cl.snapshot_receive_time = 0.0;
+		cl.snapshot_interval = 0.0;
+		cl.snapshot_jitter = 0.0;
+		cl.snapshot_buffer_msec = 0.0;
+	}
+	if ( serverTime <= cl.snapshot_server_time )
 		return;
 
 	const int sequence = cls.netchan.incoming_sequence;
@@ -2434,6 +2454,12 @@ static void CL_ComputeClientInterpolationAmount( usercmd_t* cmd )
 		if ( min_interp < 1 )
 			min_interp = 1;
 	}
+	// CN build: until the real snapshot interval is measured (cold start,
+	// first packets), never let the delay drop below a 30Hz snapshot.
+	// updaterate 101 alone gave 10ms, which the render target overran
+	// every snapshot on 30Hz servers (local bot game included).
+	if ( cl.snapshot_interval <= 0.0 && min_interp < 33 )
+		min_interp = 33;
 
 	// Zero selects one requested snapshot interval without overwriting the setting.
 	if ( ex_interp.value == 0.0f )
